@@ -8,7 +8,7 @@ echo Starting Node gateway on :8080 ...
 start "civora-gateway" cmd /k "cd /d %~dp0gateway && node src/index.js"
 
 echo Starting Vite frontend on :5173 ...
-start "civora-frontend" cmd /k "cd /d %~dp0frontend && node node_modules\vite\bin\vite.js"
+start "civora-frontend" cmd /k "cd /d %~dp0frontend && node node_modules\.bin\vite"
 
 echo.
 echo All three servers are starting in separate windows.

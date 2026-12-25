@@ -22,27 +22,25 @@ MAX_SIDE = 3000
 
 # canonical type -> (display name, keywords with spaces and punctuation removed)
 ROOM_TYPES = {
-    "kitchen": ("Kitchen", ["KITCHEN", "KITCHN", "MAINKITCHEN"]),
-    "bedroom": ("Bedroom", ["BEDROOM", "BEDRM", "BED"]),
-    "living": ("Living room", ["LIVINGROOM", "LIVING", "DRAWINGROOM", "HALL", "FAMILYROOM", "FAMILYLIVING", "LOUNGE"]),
-    "dining": ("Dining", ["DINING", "DININGROOM"]),
-    "toilet": ("Toilet", ["TOILET", "BATHROOM", "WASHROOM", "BATH", "WC", "POWDERROOM"]),
-    "parking": ("Portico / parking", ["PORTICO", "PARKING", "GARAGE", "CARPARK", "CARPORCH"]),
+    "kitchen": ("Kitchen", ["KITCHEN", "KITCHN"]),
+    "bedroom": ("Bedroom", ["BEDROOM", "BEDRM"]),
+    "living": ("Living room", ["LIVINGROOM", "LIVING", "DRAWINGROOM", "HALL"]),
+    "dining": ("Dining", ["DINING"]),
+    "toilet": ("Toilet", ["TOILET", "BATHROOM", "WASHROOM", "BATH", "WC"]),
+    "parking": ("Portico / parking", ["PORTICO", "PARKING", "GARAGE"]),
     "balcony": ("Balcony", ["BALCONY"]),
     "theater": ("Home theater", ["THEATER", "THEATRE"]),
     "pooja": ("Pooja room", ["POOJA", "PUJA", "MANDIR", "PRAYER"]),
     "store": ("Store", ["STOREROOM", "STORE"]),
-    "study": ("Study", ["STUDY", "OFFICE", "HOMEOFFICE", "WORKROOM"]),
-    "utility": ("Utility", ["UTILITY", "WASHAREA", "LAUNDRY"]),
-    "stair": ("Staircase", ["STAIRCASE", "STAIR", "LIFT", "ELEVATOR"]),
+    "study": ("Study", ["STUDY", "OFFICE"]),
+    "utility": ("Utility", ["UTILITY", "WASHAREA"]),
+    "stair": ("Staircase", ["STAIRCASE", "STAIR", "LIFT"]),
     "passage": ("Passage", ["PASSAGE", "LOBBY", "FOYER", "CORRIDOR"]),
-    "entrance": ("Entrance", ["ENTRANCE", "ENTRY", "MAINDOOR", "MAINGATE", "MAINENTRY", "GATE"]),
-    "dressing": ("Dressing room", ["DRESSING", "DRESS", "WARDROBE", "CLOSET"]),
-    "garden": ("Garden", ["GARDEN", "LAWN", "LANDSCAPE", "GREEN", "COURTYARD"]),
+    "entrance": ("Entrance", ["ENTRANCE", "ENTRY", "MAINDOOR", "MAINGATE", "MAINENTRY"]),
 }
 KEYWORDS = sorted(((k, t) for t, (_, ks) in ROOM_TYPES.items() for k in ks), key=lambda kt: -len(kt[0]))
 # Rooms whose area is not enclosed living space.
-OPEN_TYPES = {"parking", "balcony", "stair", "passage", "entrance", "garden"}
+OPEN_TYPES = {"parking", "balcony", "stair", "passage", "entrance"}
 
 ORDINALS = {
     "GROUND": 0, "GF": 0, "FIRST": 1, "1ST": 1, "SECOND": 2, "2ND": 2, "THIRD": 3, "3RD": 3,
@@ -345,28 +343,12 @@ def read_with_ocr(path, ext):
     floors_found = sorted({l["ord"] for l in labels if isinstance(l["ord"], int)})
     panels = _panels(labels, (W, H))
 
-    # --- detect sidebar / room schedule / specifications strip (usually on the right or left edge)
-    sidebar_x0 = None
-    sidebar_x1 = None
-    for b in plain:
-        t_clean = _letters(b["text"])
-        if any(k in t_clean for k in ("ROOMSCHEDULE", "KEYFEATURES", "SPECIFICATIONS", "SCHEDULEOFOPENINGS", "DOORSCHEDULE")):
-            if b["x0"] > 0.50 * W:
-                sidebar_x0 = min(sidebar_x0 or b["x0"], b["x0"])
-            elif b["x1"] < 0.50 * W:
-                sidebar_x1 = max(sidebar_x1 or b["x1"], b["x1"])
-
-    # Trim panel region to exclude the sidebar schedule column
+    # --- wall box per panel
     for p in panels:
         rx0, ry0, rx1, ry1 = p["region"]
-        if sidebar_x0 and rx1 > sidebar_x0 - 20:
-            rx1 = sidebar_x0 - 20
-        if sidebar_x1 and rx0 < sidebar_x1 + 20:
-            rx0 = sidebar_x1 + 20
-        p["region"] = (rx0, ry0, rx1, ry1)
+        # keep the label strip out of the wall search
         wb = _wall_box(img, (rx0, ry0, rx1, ry1))
         p["walls"] = wb
-
     for p in panels:
         p["walls_frac"] = [round(p["walls"][0] / W, 4), round(p["walls"][1] / H, 4),
                            round(p["walls"][2] / W, 4), round(p["walls"][3] / H, 4)]
@@ -378,21 +360,13 @@ def read_with_ocr(path, ext):
                 return p
         return panels[0]
 
-    # --- rooms (strictly in floor plan area, excluding schedule tables and duplicate legend lists)
+    # --- rooms
     hits = []
     for b in plain:
-        if b["conf"] < 0.40 or _floor_label(b["text"]) is not None:
-            continue
-        # Exclude text inside sidebar/legend schedule
-        if sidebar_x0 and b["x0"] >= sidebar_x0 - 25:
-            continue
-        if sidebar_x1 and b["x1"] <= sidebar_x1 + 25:
-            continue
-        # Exclude schedule lines with colons or count prefixes (e.g. "Living Room : 15'-0" x 14'-0"", "2 Bedrooms")
-        if ":" in b["text"] or re.match(r"^\d+\s+[A-Za-z]+", b["text"].strip()):
+        if b["conf"] < 0.5 or _floor_label(b["text"]) is not None:
             continue
         t = _letters(b["text"])
-        if len(t) < 2 or (re.search(r"\d", t) and len(re.sub(r"\D", "", t)) >= 2):
+        if len(t) < 2 or re.search(r"\d", t) and len(re.sub(r"\D", "", t)) >= 2:
             continue
         kind = None
         for kw, typ in KEYWORDS:
@@ -416,9 +390,7 @@ def read_with_ocr(path, ext):
             continue
         inst.append(h)
 
-    # Size boxes inside plan area
-    candidate_size_boxes = [b for b in plain if not (sidebar_x0 and b["x0"] >= sidebar_x0 - 25) and not (sidebar_x1 and b["x1"] <= sidebar_x1 + 25)]
-    size_boxes = [(b, parse_size(b["text"])) for b in candidate_size_boxes if parse_size(b["text"])]
+    size_boxes = [(b, parse_size(b["text"])) for b in plain if parse_size(b["text"])]
     owner = {}
     for sb, parsed in size_boxes:
         best = None
@@ -430,24 +402,8 @@ def read_with_ocr(path, ext):
         if best and best[0] <= 42 * max(1, base):
             owner.setdefault(best[1], []).append((sb, parsed))
 
-    # Refine wall envelope if size boxes pinpoint the actual floor plan footprint
-    if size_boxes and len(panels) == 1:
-        sb_x0 = min(b["x0"] for b, _ in size_boxes)
-        sb_x1 = max(b["x1"] for b, _ in size_boxes)
-        sb_y0 = min(b["y0"] for b, _ in size_boxes)
-        sb_y1 = max(b["y1"] for b, _ in size_boxes)
-        p = panels[0]
-        cur_w = p["walls"]
-        env_x0 = max(cur_w[0], sb_x0 - 160 * base)
-        env_x1 = min(cur_w[2], sb_x1 + 160 * base)
-        env_y0 = max(cur_w[1], sb_y0 - 150 * base)
-        env_y1 = min(cur_w[3], sb_y1 + 160 * base)
-        if env_x1 > env_x0 and env_y1 > env_y0:
-            p["walls"] = (env_x0, env_y0, env_x1, env_y1)
-            p["walls_frac"] = [round(env_x0 / W, 4), round(env_y0 / H, 4), round(env_x1 / W, 4), round(env_y1 / H, 4)]
-
     # Is there a MASTER label right above a bedroom? (e.g. 'MASTER' / 'MASTER BEDROOM')
-    master_boxes = [b for b in candidate_size_boxes if "MASTER" in _letters(b["text"])]
+    master_boxes = [b for b in plain if "MASTER" in _letters(b["text"])]
 
     rooms = []
     for i, h in enumerate(inst):
@@ -459,13 +415,8 @@ def read_with_ocr(path, ext):
         fx = min(1.0, max(0.0, (_cx(h) - x0) / max(1, x1 - x0)))
         fy = min(1.0, max(0.0, (_cy(h) - y0) / max(1, y1 - y0)))
         name = ROOM_TYPES[typ][0]
-        if typ == "bedroom":
-            if any(abs(_cx(m) - _cx(h)) < 60 * base and -30 * base < _cy(h) - _cy(m) < 30 * base for m in master_boxes):
-                name = "Master bedroom"
-            elif "2" in h["text"] or "TWO" in _letters(h["text"]):
-                name = "Bedroom 2"
-            elif "1" in h["text"] or "ONE" in _letters(h["text"]):
-                name = "Bedroom 1"
+        if typ == "bedroom" and any(abs(_cx(m) - _cx(h)) < 60 * base and -30 * base < _cy(h) - _cy(m) < 30 * base for m in master_boxes):
+            name = "Master bedroom"
         size = None
         cands = owner.get(i, [])
         if cands:

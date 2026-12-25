@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
+import Mistri from './Mistri.jsx';
 
 export default function Shell() {
   const { pathname } = useLocation();
@@ -22,6 +23,7 @@ export default function Shell() {
       <main>
         <Outlet />
       </main>
+      <Mistri />
     </>
   );
 }

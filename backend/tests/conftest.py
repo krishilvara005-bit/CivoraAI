@@ -13,7 +13,6 @@ def app(tmp_path):
         "TESTING": True,
         "DATABASE": str(tmp_path / "t.db"),
         "UPLOAD_DIR": str(tmp_path / "up"),
-        "GEMINI_API_KEY": "",
         "ANTHROPIC_API_KEY": "",
         "READ_ASYNC": False,
     })

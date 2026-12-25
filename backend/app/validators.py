@@ -5,13 +5,12 @@ from .engines.vastu import COMPASS, ROOM_RULES
 
 ZONES = ("II", "III", "IV", "V")
 SOILS = ("Rock", "Hard soil", "Medium soil", "Soft soil")
-GRADES = ("M20", "M25", "M30", "M35")
-FRAMINGS = ("RCC Frame", "Steel Frame", "Load Bearing")
+GRADES = ("M20", "M25", "M30")
 RANGES = (10, 15, 20)
 NORTHS = ("top", "right", "bottom", "left")
 ALLOWED_EXT = {"jpg", "jpeg", "png", "pdf", "dxf", "dwg"}
 FLOOR_RE = re.compile(r"^G(\+[0-9])?$")
-KNOWN = {"floors", "area", "zone", "soil", "grade", "framing", "rate", "range", "north", "rooms"}
+KNOWN = {"floors", "area", "zone", "soil", "grade", "rate", "range", "north", "rooms"}
 
 
 def _number(value, lo, hi):
@@ -66,9 +65,7 @@ def clean_inputs(raw):
         elif key == "soil":
             clean[key], errors[key] = (value, None) if value in SOILS else (None, "Unknown soil type.")
         elif key == "grade":
-            clean[key], errors[key] = (value, None) if value in GRADES else (None, "Use M20, M25, M30 or M35.")
-        elif key == "framing":
-            clean[key], errors[key] = (value, None) if value in FRAMINGS else (None, "Use RCC Frame, Steel Frame or Load Bearing.")
+            clean[key], errors[key] = (value, None) if value in GRADES else (None, "Use M20, M25 or M30.")
         elif key == "north":
             clean[key], errors[key] = (value, None) if value in NORTHS else (None, "Use top, right, bottom or left.")
         elif key == "rooms":

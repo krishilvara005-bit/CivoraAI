@@ -63,7 +63,7 @@ def test_assistant_without_key(client):
 
 def test_assistant_with_stub(app, client, monkeypatch):
     from app import assistant
-    app.config["GEMINI_API_KEY"] = "test"
+    app.config["ANTHROPIC_API_KEY"] = "test"
     monkeypatch.setattr(assistant, "call_model", lambda msgs, system=None: "Namaste")
     r = client.post("/api/assistant", json={"messages": [{"role": "user", "content": "hi"}]})
     assert r.get_json() == {"reply": "Namaste"}
@@ -167,7 +167,7 @@ def test_old_database_is_migrated(tmp_path):
 
 def test_assistant_errors_are_specific(app, client, monkeypatch):
     from app import assistant
-    app.config["GEMINI_API_KEY"] = "test"
+    app.config["ANTHROPIC_API_KEY"] = "test"
 
     def boom(msgs, system=None):
         raise assistant.AssistantError("Mistri's API key was rejected.")
@@ -178,7 +178,7 @@ def test_assistant_errors_are_specific(app, client, monkeypatch):
 
 def test_assistant_gets_project_context(app, client, project, monkeypatch):
     from app import assistant
-    app.config["GEMINI_API_KEY"] = "test"
+    app.config["ANTHROPIC_API_KEY"] = "test"
     read_with(monkeypatch, READING)
     upload(client, project["id"])
     seen = {}

@@ -56,16 +56,7 @@ def model_json(pid):
     row = plan_row(pid)
     reading = detect.load_reading(row["reading"]) if row else None
     effective, src, notes = detect.effective_inputs(inputs, reading)
-    reading_state = detect.state_of(row["reading_status"] if row else None, reading)
-    ctx = {
-        "src": src,
-        "notes": notes,
-        "facts": detect.facts_of(reading),
-        "found": detect.found_rooms(reading),
-        "reading": reading,
-        "reading_state": reading_state,
-        "has_plan": row is not None,
-    }
+    ctx = {"src": src, "notes": notes, "facts": detect.facts_of(reading), "found": detect.found_rooms(reading)}
     return {
         "inputs": inputs,
         "effective": effective,

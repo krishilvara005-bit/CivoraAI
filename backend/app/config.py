@@ -22,11 +22,9 @@ class Config:
     DATABASE = str(DATA_DIR / "civora.db")
     UPLOAD_DIR = str(DATA_DIR / "uploads")
     MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "25"))
-    GEMINI_API_KEY = _clean(os.environ.get("GEMINI_API_KEY"))
-    GEMINI_MODEL = _clean(os.environ.get("GEMINI_MODEL")) or "gemini-2.5-flash"
-    GEMINI_FALLBACK_MODELS = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-1.5-flash,gemini-1.5-pro,gemini-2.0-flash").split(",") if m.strip()]
     ANTHROPIC_API_KEY = _clean(os.environ.get("ANTHROPIC_API_KEY"))
     ANTHROPIC_MODEL = _clean(os.environ.get("ANTHROPIC_MODEL")) or "claude-sonnet-5-5"
+    # Tried in order if the main model is not available to this API key.
     ANTHROPIC_FALLBACK_MODELS = [m.strip() for m in os.environ.get("ANTHROPIC_FALLBACK_MODELS", "claude-haiku-5-5").split(",") if m.strip()]
     # "ocr" reads the drawing locally. "vision" asks Claude to read it (falls back to OCR on any failure).
     PLAN_READER = _clean(os.environ.get("PLAN_READER")) or "ocr"
