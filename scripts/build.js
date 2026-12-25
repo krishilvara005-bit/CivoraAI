@@ -1,5 +1,6 @@
 import { execFileSync, execSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -54,7 +55,35 @@ const buildEnvWithPydeps = () => {
 const isBackendReady = (pyCmd, env) =>
   isWin ? canExecute(pyCmd, ['-c', 'import flask'], env) : canExecute(pyCmd, ['-c', 'import flask, gunicorn'], env);
 
-const installPythonDeps = () => {
+const ensurePip = async (pyCmd, env) => {
+  if (canExecute(pyCmd, ['-m', 'pip', '--version'], env)) return true;
+
+  console.log(`[Backend] pip missing for ${pyCmd}; trying ensurepip...`);
+  if (tryRun(pyCmd, ['-m', 'ensurepip', '--upgrade'], { env }) && canExecute(pyCmd, ['-m', 'pip', '--version'], env)) {
+    return true;
+  }
+
+  console.log('[Backend] ensurepip unavailable; downloading get-pip.py...');
+  const getPipPath = path.join(os.tmpdir(), `get-pip-${process.pid}.py`);
+  try {
+    const res = await fetch('https://bootstrap.pypa.io/get-pip.py', { signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    fs.writeFileSync(getPipPath, await res.text());
+    const flagSets = isWin ? [[]] : [['--break-system-packages'], ['--user'], []];
+    for (const flags of flagSets) {
+      if (tryRun(pyCmd, [getPipPath, '--no-warn-script-location', ...flags], { env })) {
+        if (canExecute(pyCmd, ['-m', 'pip', '--version'], env)) return true;
+      }
+    }
+  } catch (err) {
+    console.error('[Backend] Failed to bootstrap pip:', err.message);
+  } finally {
+    try { fs.unlinkSync(getPipPath); } catch {}
+  }
+  return false;
+};
+
+const installPythonDeps = async () => {
   const sysPy = findSystemPython();
   if (!sysPy) {
     console.error('[Backend] ERROR: No python interpreter found in PATH.');
@@ -78,7 +107,7 @@ const installPythonDeps = () => {
 
   // Prefer a project-local virtualenv so packages stay inside the project dir on Render.
   if (fs.existsSync(venvPy) || tryRun(sysPy, ['-m', 'venv', venvDir])) {
-    if (fs.existsSync(venvPy)) {
+    if (fs.existsSync(venvPy) && (await ensurePip(venvPy, process.env))) {
       console.log(`[Backend] Installing requirements into virtualenv: ${venvDir}`);
       if (!tryRun(venvPy, ['-m', 'pip', 'install', '--no-cache-dir', '-r', reqFile])) {
         console.warn('[Backend] Full requirements.txt failed in venv; installing core API deps...');
@@ -89,11 +118,17 @@ const installPythonDeps = () => {
         return;
       }
     }
+    // Never leave behind an empty/broken virtualenv that could confuse startup.
+    try { fs.rmSync(venvDir, { recursive: true, force: true }); } catch {}
   }
 
-  // Fallback: install directly into backend/.pydeps via --target (no venv needed, avoids PEP 668,
-  // and stays inside the project directory so Render carries it from build to runtime).
-  console.log(`[Backend] Virtualenv unavailable or incomplete; installing into ${pydepsDir}`);
+  // Fallback: bootstrap pip if needed, then install directly into backend/.pydeps via --target.
+  if (!(await ensurePip(sysPy, process.env))) {
+    console.error('[Backend] ERROR: Could not obtain pip for system Python.');
+    return;
+  }
+
+  console.log(`[Backend] Installing into ${pydepsDir} via --target...`);
   fs.mkdirSync(pydepsDir, { recursive: true });
   if (!tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', '--upgrade', '--target', pydepsDir, '-r', reqFile])) {
     console.warn('[Backend] Full requirements.txt failed with --target; installing core API deps...');
@@ -128,6 +163,6 @@ console.log('\n=== [3/4] Installing Gateway Dependencies ===');
 execSync(`${npmCmd} --prefix gateway install`, { cwd: root, stdio: 'inherit' });
 
 console.log('\n=== [4/4] Installing Python Backend Requirements ===');
-installPythonDeps();
+await installPythonDeps();
 
 console.log('\n=== Civora AI Platform Build Complete ===');
