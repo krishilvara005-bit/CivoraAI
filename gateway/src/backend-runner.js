@@ -46,7 +46,14 @@ export function isOcrReady(py, env) {
 export function makeBackendEnv(pydepsDir, ocrStatusFile = null) {
   const sep = isWin ? ';' : ':';
   const existing = process.env.PYTHONPATH || '';
-  const env = { ...process.env, FLASK_APP: 'wsgi', PYTHONUNBUFFERED: '1' };
+  const env = {
+    ...process.env,
+    FLASK_APP: 'wsgi',
+    PYTHONUNBUFFERED: '1',
+    OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || '1',
+    OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS || '1',
+    MKL_NUM_THREADS: process.env.MKL_NUM_THREADS || '1',
+  };
   if (pydepsDir && fs.existsSync(pydepsDir)) {
     env.PYTHONPATH = existing ? `${pydepsDir}${sep}${existing}` : pydepsDir;
   }

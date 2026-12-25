@@ -9,14 +9,17 @@ Nothing is invented. A detail that cannot be read stays None and a warning expla
 """
 import base64
 import difflib
+import gc
 import io
 import json
 import math
+import os
 import re
 import threading
 
 M_TO_FT = 3.28084
-MAX_SIDE = 3000
+_LOW_MEM = os.environ.get("RENDER") == "true" or os.environ.get("CIVORA_LOW_MEM") == "1"
+MAX_SIDE = 1600 if _LOW_MEM else 3000
 
 # ---------------------------------------------------------------- vocabulary
 
@@ -121,7 +124,17 @@ def _ocr_engine():
             importlib.invalidate_caches()
             from rapidocr_onnxruntime import RapidOCR
 
-            _engine = RapidOCR()
+            if _LOW_MEM:
+                _engine = RapidOCR(
+                    intra_op_num_threads=1,
+                    inter_op_num_threads=1,
+                    det_limit_type="max",
+                    det_limit_side_len=1280,
+                    rec_batch_num=1,
+                    cls_batch_num=1,
+                )
+            else:
+                _engine = RapidOCR()
         return _engine
 
 
@@ -322,12 +335,23 @@ def read_with_ocr(path, ext):
         warnings.append(f"The PDF has {extra_pages + 1} pages. Only the first page was read.")
 
     long_side = max(W, H)
-    base = 1800 / long_side if long_side < 1800 else 1.0
+    if _LOW_MEM:
+        base = 1280 / long_side if long_side < 1280 else min(1.0, 1280 / long_side)
+        scales = [base]
+        rot_scale = base
+    else:
+        base = 1800 / long_side if long_side < 1800 else 1.0
+        scales = [base, base * 2 if long_side < 1200 else base * 0.6]
+        rot_scale = base * (2 if long_side < 1200 else 1)
     boxes = []
-    for s in (base, base * 2 if long_side < 1200 else base * 0.6):
+    for s in scales:
         boxes += _boxes(img, s)
+        if _LOW_MEM:
+            gc.collect()
     for rot in (-1, 1):
-        boxes += [b for b in _boxes(img, base * (2 if long_side < 1200 else 1), rot) if b["conf"] >= 0.5]
+        boxes += [b for b in _boxes(img, rot_scale, rot) if b["conf"] >= 0.5]
+        if _LOW_MEM:
+            gc.collect()
     plain = [b for b in boxes if b["rot"] == 0]
     if not plain:
         return _empty("unreadable", ["No text could be read from this drawing. Enter the details manually."], W, H)
@@ -699,3 +723,9 @@ def _safe_ocr(path, ext):
     except Exception as e:
         logging.warning("Drawing reader failed: %s: %s", type(e).__name__, e)
         return _empty("unreadable", [f"The drawing could not be read ({type(e).__name__}). Enter the details manually."])
+    finally:
+        if _LOW_MEM:
+            global _engine
+            with _lock:
+                _engine = None
+            gc.collect()
