@@ -12,6 +12,22 @@ const pydepsDir = path.join(backendDir, '.pydeps');
 const isWin = process.platform === 'win32';
 const npmCmd = isWin ? 'npm.cmd' : 'npm';
 
+const CORE_DEPS = ['Flask>=3.0,<4', 'gunicorn>=22', 'python-dotenv>=1.0', 'anthropic>=0.40'];
+// Install RapidOCR's deps with opencv-python-headless on Linux so libGL.so.1 is not required.
+const OCR_BASE_DEPS = [
+  'pymupdf>=1.24',
+  'pillow>=10',
+  'numpy>=1.26',
+  'onnxruntime>=1.16',
+  'pyclipper',
+  'PyYAML',
+  'Shapely',
+  'six',
+  'tqdm',
+  isWin ? 'opencv-python>=4.8' : 'opencv-python-headless>=4.8',
+];
+const OCR_PKG = 'rapidocr-onnxruntime>=1.3';
+
 if (process.env.CIVORA_SKIP_POSTINSTALL === '1' && process.env.npm_lifecycle_event === 'postinstall') {
   console.log('Skipping postinstall (CIVORA_SKIP_POSTINSTALL=1).');
   process.exit(0);
@@ -52,8 +68,11 @@ const buildEnvWithPydeps = () => {
   };
 };
 
-const isBackendReady = (pyCmd, env) =>
+const isCoreReady = (pyCmd, env) =>
   isWin ? canExecute(pyCmd, ['-c', 'import flask'], env) : canExecute(pyCmd, ['-c', 'import flask, gunicorn'], env);
+
+const isOcrReady = (pyCmd, env) =>
+  canExecute(pyCmd, ['-c', 'import cv2, fitz, PIL, numpy; from rapidocr_onnxruntime import RapidOCR'], env);
 
 const ensurePip = async (pyCmd, env) => {
   if (canExecute(pyCmd, ['-m', 'pip', '--version'], env)) return true;
@@ -83,6 +102,18 @@ const ensurePip = async (pyCmd, env) => {
   return false;
 };
 
+const installCoreAndOcr = (pyCmd, extraArgs = [], env = process.env) => {
+  const baseArgs = ['--no-cache-dir', '--prefer-binary', ...extraArgs];
+  if (!isCoreReady(pyCmd, env)) {
+    tryRun(pyCmd, ['-m', 'pip', 'install', ...baseArgs, ...CORE_DEPS], { env });
+  }
+  if (!isOcrReady(pyCmd, env)) {
+    if (tryRun(pyCmd, ['-m', 'pip', 'install', ...baseArgs, ...OCR_BASE_DEPS], { env })) {
+      tryRun(pyCmd, ['-m', 'pip', 'install', ...baseArgs, '--no-deps', OCR_PKG], { env });
+    }
+  }
+};
+
 const installPythonDeps = async () => {
   const sysPy = findSystemPython();
   if (!sysPy) {
@@ -92,65 +123,41 @@ const installPythonDeps = async () => {
   console.log(`[Backend] System Python: ${sysPy}`);
 
   const venvPy = getVenvPython();
-  const reqFile = path.join(backendDir, 'requirements.txt');
-  const coreDeps = ['Flask>=3.0,<4', 'gunicorn>=22', 'python-dotenv>=1.0', 'anthropic>=0.40'];
 
-  // Fast path: skip reinstalling when postinstall already ran right before `npm run build`.
-  if (fs.existsSync(venvPy) && isBackendReady(venvPy, process.env)) {
-    console.log(`[Backend] Already ready in virtualenv: ${venvPy}`);
+  // Fast path: skip reinstalling when postinstall already installed both core and OCR deps.
+  if (fs.existsSync(venvPy) && isCoreReady(venvPy, process.env) && isOcrReady(venvPy, process.env)) {
+    console.log(`[Backend] Core + OCR already ready in virtualenv: ${venvPy}`);
     return;
   }
-  if (fs.existsSync(pydepsDir) && isBackendReady(sysPy, buildEnvWithPydeps())) {
-    console.log(`[Backend] Already ready in ${pydepsDir}`);
+  if (fs.existsSync(pydepsDir) && isCoreReady(sysPy, buildEnvWithPydeps()) && isOcrReady(sysPy, buildEnvWithPydeps())) {
+    console.log(`[Backend] Core + OCR already ready in ${pydepsDir}`);
     return;
   }
 
   // Prefer a project-local virtualenv so packages stay inside the project dir on Render.
   if (fs.existsSync(venvPy) || tryRun(sysPy, ['-m', 'venv', venvDir])) {
     if (fs.existsSync(venvPy) && (await ensurePip(venvPy, process.env))) {
-      console.log(`[Backend] Installing requirements into virtualenv: ${venvDir}`);
-      if (!tryRun(venvPy, ['-m', 'pip', 'install', '--no-cache-dir', '-r', reqFile])) {
-        console.warn('[Backend] Full requirements.txt failed in venv; installing core API deps...');
-        tryRun(venvPy, ['-m', 'pip', 'install', '--no-cache-dir', ...coreDeps]);
-      }
-      if (isBackendReady(venvPy, process.env)) {
-        console.log('[Backend] Verified Flask/Gunicorn ready in virtualenv.');
+      console.log(`[Backend] Installing core + headless OCR deps into virtualenv: ${venvDir}`);
+      installCoreAndOcr(venvPy, [], process.env);
+      if (isCoreReady(venvPy, process.env)) {
+        console.log(`[Backend] Core ready in venv; OCR ready=${isOcrReady(venvPy, process.env)}`);
         return;
       }
     }
-    // Never leave behind an empty/broken virtualenv that could confuse startup.
     try { fs.rmSync(venvDir, { recursive: true, force: true }); } catch {}
   }
 
-  // Fallback: bootstrap pip if needed, then install directly into backend/.pydeps via --target.
+  // Fallback: install directly into backend/.pydeps via --target (no venv needed, avoids PEP 668).
   if (!(await ensurePip(sysPy, process.env))) {
     console.error('[Backend] ERROR: Could not obtain pip for system Python.');
     return;
   }
 
-  console.log(`[Backend] Installing into ${pydepsDir} via --target...`);
+  console.log(`[Backend] Installing core + headless OCR deps into ${pydepsDir}...`);
   fs.mkdirSync(pydepsDir, { recursive: true });
-  if (!tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', '--upgrade', '--target', pydepsDir, '-r', reqFile])) {
-    console.warn('[Backend] Full requirements.txt failed with --target; installing core API deps...');
-    tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', '--upgrade', '--target', pydepsDir, ...coreDeps]);
-  }
-  if (isBackendReady(sysPy, buildEnvWithPydeps())) {
-    console.log(`[Backend] Verified Flask/Gunicorn ready in ${pydepsDir}.`);
-    return;
-  }
-
-  // Last resort: standard pip install (with --break-system-packages on Debian Bookworm if needed).
-  const extraFlags = isWin ? [[]] : [['--break-system-packages'], [], ['--user']];
-  for (const flags of extraFlags) {
-    if (tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', ...flags, ...coreDeps])) {
-      break;
-    }
-  }
-  if (isBackendReady(sysPy, process.env)) {
-    console.log('[Backend] Verified Flask/Gunicorn ready in system Python.');
-  } else {
-    console.error('[Backend] ERROR: Flask/Gunicorn still not importable after all install attempts.');
-  }
+  const env = buildEnvWithPydeps();
+  installCoreAndOcr(sysPy, ['--target', pydepsDir], env);
+  console.log(`[Backend] Core ready=${isCoreReady(sysPy, env)}; OCR ready=${isOcrReady(sysPy, env)}`);
 };
 
 console.log('=== [1/4] Installing Frontend Dependencies ===');

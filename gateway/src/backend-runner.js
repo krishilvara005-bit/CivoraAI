@@ -5,6 +5,20 @@ import path from 'node:path';
 
 const isWin = process.platform === 'win32';
 const CORE_DEPS = ['Flask>=3.0,<4', 'gunicorn>=22', 'python-dotenv>=1.0', 'anthropic>=0.40'];
+// Install RapidOCR's deps using opencv-python-headless on Linux so libGL.so.1 is not required.
+const OCR_BASE_DEPS = [
+  'pymupdf>=1.24',
+  'pillow>=10',
+  'numpy>=1.26',
+  'onnxruntime>=1.16',
+  'pyclipper',
+  'PyYAML',
+  'Shapely',
+  'six',
+  'tqdm',
+  isWin ? 'opencv-python>=4.8' : 'opencv-python-headless>=4.8',
+];
+const OCR_PKG = 'rapidocr-onnxruntime>=1.3';
 
 export function createStatusWriter(statusFile) {
   return (value) => {
@@ -25,12 +39,19 @@ export function canExecute(cmd, args = ['--version'], env = process.env) {
   }
 }
 
-export function makeBackendEnv(pydepsDir) {
+export function isOcrReady(py, env) {
+  return canExecute(py, ['-c', 'import cv2, fitz, PIL, numpy; from rapidocr_onnxruntime import RapidOCR'], env);
+}
+
+export function makeBackendEnv(pydepsDir, ocrStatusFile = null) {
   const sep = isWin ? ';' : ':';
   const existing = process.env.PYTHONPATH || '';
   const env = { ...process.env, FLASK_APP: 'wsgi', PYTHONUNBUFFERED: '1' };
   if (pydepsDir && fs.existsSync(pydepsDir)) {
     env.PYTHONPATH = existing ? `${pydepsDir}${sep}${existing}` : pydepsDir;
+  }
+  if (ocrStatusFile) {
+    env.CIVORA_OCR_STATUS_FILE = ocrStatusFile;
   }
   return env;
 }
@@ -47,11 +68,11 @@ export function listPythonCandidates(backendDir) {
   return [...new Set(out)];
 }
 
-export function findPythonWithFlask(backendDir, pydepsDir) {
-  const envWithDeps = makeBackendEnv(pydepsDir);
+export function findPythonWithFlask(backendDir, pydepsDir, ocrStatusFile = null) {
+  const envWithDeps = makeBackendEnv(pydepsDir, ocrStatusFile);
   for (const py of listPythonCandidates(backendDir)) {
     if (canExecute(py, ['-c', 'import flask'], envWithDeps)) return { py, env: envWithDeps };
-    if (canExecute(py, ['-c', 'import flask'], process.env)) return { py, env: makeBackendEnv(null) };
+    if (canExecute(py, ['-c', 'import flask'], process.env)) return { py, env: makeBackendEnv(null, ocrStatusFile) };
   }
   return null;
 }
@@ -59,7 +80,7 @@ export function findPythonWithFlask(backendDir, pydepsDir) {
 async function ensurePipForPython(py, env, writeStatus) {
   if (canExecute(py, ['-m', 'pip', '--version'], env)) return true;
 
-  writeStatus('bootstrapping_pip');
+  if (writeStatus) writeStatus('bootstrapping_pip');
   console.log(`[Backend] pip missing for ${py}; trying ensurepip...`);
   try {
     execFileSync(py, ['-m', 'ensurepip', '--upgrade'], { stdio: 'inherit', env });
@@ -91,7 +112,54 @@ async function ensurePipForPython(py, env, writeStatus) {
   return false;
 }
 
-async function selfHealCoreDeps(backendDir, pydepsDir, writeStatus) {
+function runAsync(cmd, args, env) {
+  return new Promise((resolve) => {
+    const p = spawn(cmd, args, { stdio: 'inherit', env });
+    p.on('error', () => resolve(false));
+    p.on('exit', (code) => resolve(code === 0));
+  });
+}
+
+async function installOcrInBackground(py, env, pydepsDir, writeOcrStatus) {
+  if (isOcrReady(py, env)) {
+    writeOcrStatus('ready');
+    return;
+  }
+
+  writeOcrStatus('installing');
+  console.log(`[Backend] Drawing reader not found; installing headless OCR deps into ${pydepsDir}...`);
+  fs.mkdirSync(pydepsDir, { recursive: true });
+
+  const hasPip = await ensurePipForPython(py, env, null);
+  if (!hasPip) {
+    writeOcrStatus('pip_missing');
+    return;
+  }
+
+  const targetArgs = ['--no-cache-dir', '--prefer-binary', '--target', pydepsDir];
+  const baseOk = await runAsync(py, ['-m', 'pip', 'install', ...targetArgs, ...OCR_BASE_DEPS], env);
+  if (!baseOk) {
+    console.error('[Backend] OCR base dependency install failed.');
+    writeOcrStatus('failed_base');
+    return;
+  }
+  const ocrOk = await runAsync(py, ['-m', 'pip', 'install', ...targetArgs, '--no-deps', OCR_PKG], env);
+  if (!ocrOk) {
+    console.error('[Backend] rapidocr-onnxruntime install failed.');
+    writeOcrStatus('failed_ocr');
+    return;
+  }
+
+  if (isOcrReady(py, env)) {
+    console.log('[Backend] Drawing reader (RapidOCR + PyMuPDF + headless OpenCV) is ready.');
+    writeOcrStatus('ready');
+  } else {
+    console.error('[Backend] Drawing reader still failed to import after install.');
+    writeOcrStatus('failed_import');
+  }
+}
+
+async function selfHealCoreDeps(backendDir, pydepsDir, ocrStatusFile, writeStatus) {
   const candidates = listPythonCandidates(backendDir);
   if (!candidates.length) {
     writeStatus('no_python');
@@ -100,7 +168,7 @@ async function selfHealCoreDeps(backendDir, pydepsDir, writeStatus) {
   // Prefer system Python (last candidate if venv is first) for --target .pydeps installs.
   const py = candidates[candidates.length - 1];
   fs.mkdirSync(pydepsDir, { recursive: true });
-  const env = makeBackendEnv(pydepsDir);
+  const env = makeBackendEnv(pydepsDir, ocrStatusFile);
 
   const hasPip = await ensurePipForPython(py, env, writeStatus);
   if (!hasPip) {
@@ -111,7 +179,7 @@ async function selfHealCoreDeps(backendDir, pydepsDir, writeStatus) {
   writeStatus('installing_core_deps');
   console.log(`[Backend] Installing core Flask dependencies into ${pydepsDir}...`);
   try {
-    execFileSync(py, ['-m', 'pip', 'install', '--no-cache-dir', '--target', pydepsDir, ...CORE_DEPS], {
+    execFileSync(py, ['-m', 'pip', 'install', '--no-cache-dir', '--prefer-binary', '--target', pydepsDir, ...CORE_DEPS], {
       stdio: 'inherit',
       env,
     });
@@ -121,17 +189,20 @@ async function selfHealCoreDeps(backendDir, pydepsDir, writeStatus) {
     return null;
   }
 
-  const found = findPythonWithFlask(backendDir, pydepsDir);
+  const found = findPythonWithFlask(backendDir, pydepsDir, ocrStatusFile);
   if (!found) writeStatus('missing_flask_after_install');
   return found;
 }
 
 export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onProcess }) {
   const pydepsDir = path.join(backendDir, '.pydeps');
+  const ocrStatusFile = path.join(os.tmpdir(), `civora-ocr-status-${process.pid}.txt`);
   const writeStatus = createStatusWriter(statusFile);
+  const writeOcrStatus = createStatusWriter(ocrStatusFile);
   let shuttingDown = false;
   let active = null;
   let restartAttempts = 0;
+  let ocrInstallStarted = false;
 
   const setActive = (proc) => {
     active = proc;
@@ -149,6 +220,14 @@ export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onP
 
     const proc = spawn(py, args, { cwd: backendDir, stdio: 'inherit', env });
     setActive(proc);
+
+    if (!ocrInstallStarted) {
+      ocrInstallStarted = true;
+      installOcrInBackground(py, env, pydepsDir, writeOcrStatus).catch((err) => {
+        console.error('[Backend] Unexpected OCR install error:', err.message);
+        writeOcrStatus('failed');
+      });
+    }
 
     proc.on('error', (err) => {
       console.error('[Backend] Failed to launch:', err.message);
@@ -179,10 +258,10 @@ export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onP
       return;
     }
 
-    let found = findPythonWithFlask(backendDir, pydepsDir);
+    let found = findPythonWithFlask(backendDir, pydepsDir, ocrStatusFile);
     if (!found) {
       console.warn('[Backend] Flask not found at startup; attempting one-time core install...');
-      found = await selfHealCoreDeps(backendDir, pydepsDir, writeStatus);
+      found = await selfHealCoreDeps(backendDir, pydepsDir, ocrStatusFile, writeStatus);
     }
     if (found && !shuttingDown) launch(found);
   };
@@ -195,6 +274,7 @@ export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onP
       if (active) {
         try { active.kill('SIGTERM'); } catch {}
       }
+      try { fs.unlinkSync(ocrStatusFile); } catch {}
     },
   };
 }

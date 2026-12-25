@@ -117,6 +117,8 @@ def _ocr_engine():
     global _engine
     with _lock:
         if _engine is None:
+            import importlib
+            importlib.invalidate_caches()
             from rapidocr_onnxruntime import RapidOCR
 
             _engine = RapidOCR()
@@ -664,11 +666,36 @@ def read_plan(path, ext, api_key="", model="", mode="ocr"):
     return _safe_ocr(path, ext)
 
 
+def _ocr_status():
+    import os
+    status_file = os.environ.get("CIVORA_OCR_STATUS_FILE")
+    if not status_file:
+        return None
+    try:
+        with open(status_file, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
 def _safe_ocr(path, ext):
+    import importlib
+    import logging
+
+    importlib.invalidate_caches()
     try:
         return read_with_ocr(path, ext)
-    except ImportError:
+    except ImportError as e:
+        logging.warning("Drawing reader ImportError: %s", e)
+        status = _ocr_status()
+        if status == "installing":
+            return _empty("unavailable", [
+                "The drawing reader is still being installed on the server. Click 'Read again' in about a minute."])
+        if "libGL" in str(e) or "cv2" in str(e):
+            return _empty("unavailable", [
+                f"The drawing reader could not load OpenCV ({e})."])
         return _empty("unavailable", [
             "The drawing reader is not installed on the server. Run: pip install rapidocr-onnxruntime pymupdf"])
     except Exception as e:
+        logging.warning("Drawing reader failed: %s: %s", type(e).__name__, e)
         return _empty("unreadable", [f"The drawing could not be read ({type(e).__name__}). Enter the details manually."])
