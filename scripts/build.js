@@ -7,6 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
 const backendDir = path.join(root, 'backend');
 const venvDir = path.join(backendDir, '.venv');
+const pydepsDir = path.join(backendDir, '.pydeps');
 const isWin = process.platform === 'win32';
 const npmCmd = isWin ? 'npm.cmd' : 'npm';
 
@@ -15,18 +16,18 @@ if (process.env.CIVORA_SKIP_POSTINSTALL === '1' && process.env.npm_lifecycle_eve
   process.exit(0);
 }
 
-const tryRun = (cmd, args, cwd = root) => {
+const tryRun = (cmd, args, options = {}) => {
   try {
-    execFileSync(cmd, args, { cwd, stdio: 'inherit' });
+    execFileSync(cmd, args, { cwd: root, stdio: 'inherit', ...options });
     return true;
   } catch {
     return false;
   }
 };
 
-const canExecute = (cmd, args = ['--version']) => {
+const canExecute = (cmd, args = ['--version'], env = process.env) => {
   try {
-    execFileSync(cmd, args, { stdio: 'ignore' });
+    execFileSync(cmd, args, { stdio: 'ignore', env });
     return true;
   } catch {
     return false;
@@ -41,61 +42,84 @@ const findSystemPython = () => {
 const getVenvPython = () =>
   isWin ? path.join(venvDir, 'Scripts', 'python.exe') : path.join(venvDir, 'bin', 'python');
 
+const buildEnvWithPydeps = () => {
+  const sep = isWin ? ';' : ':';
+  const existing = process.env.PYTHONPATH || '';
+  return {
+    ...process.env,
+    PYTHONPATH: existing ? `${pydepsDir}${sep}${existing}` : pydepsDir,
+  };
+};
+
+const isBackendReady = (pyCmd, env) =>
+  isWin ? canExecute(pyCmd, ['-c', 'import flask'], env) : canExecute(pyCmd, ['-c', 'import flask, gunicorn'], env);
+
 const installPythonDeps = () => {
   const sysPy = findSystemPython();
   if (!sysPy) {
-    console.warn('[Backend] No python interpreter found; backend dependencies were not installed.');
+    console.error('[Backend] ERROR: No python interpreter found in PATH.');
     return;
   }
+  console.log(`[Backend] System Python: ${sysPy}`);
 
-  let targetPy = sysPy;
   const venvPy = getVenvPython();
-
-  if (fs.existsSync(venvPy) || tryRun(sysPy, ['-m', 'venv', venvDir], root)) {
-    if (fs.existsSync(venvPy)) {
-      targetPy = venvPy;
-      console.log(`[Backend] Using virtualenv interpreter: ${targetPy}`);
-    }
-  }
-
-  const extraFlags = targetPy === sysPy && !isWin ? [['--break-system-packages'], [], ['--user']] : [[]];
   const reqFile = path.join(backendDir, 'requirements.txt');
   const coreDeps = ['Flask>=3.0,<4', 'gunicorn>=22', 'python-dotenv>=1.0', 'anthropic>=0.40'];
 
-  if (targetPy !== sysPy) {
-    tryRun(targetPy, ['-m', 'pip', 'install', '--upgrade', 'pip'], root);
+  // Fast path: skip reinstalling when postinstall already ran right before `npm run build`.
+  if (fs.existsSync(venvPy) && isBackendReady(venvPy, process.env)) {
+    console.log(`[Backend] Already ready in virtualenv: ${venvPy}`);
+    return;
+  }
+  if (fs.existsSync(pydepsDir) && isBackendReady(sysPy, buildEnvWithPydeps())) {
+    console.log(`[Backend] Already ready in ${pydepsDir}`);
+    return;
   }
 
-  let installed = false;
-  for (const flags of extraFlags) {
-    if (tryRun(targetPy, ['-m', 'pip', 'install', '--no-cache-dir', ...flags, '-r', reqFile], root)) {
-      installed = true;
-      break;
-    }
-  }
-
-  if (!installed) {
-    console.warn('[Backend] Full requirements.txt install failed. Trying core API dependencies so backend can still start...');
-    for (const flags of extraFlags) {
-      if (tryRun(targetPy, ['-m', 'pip', 'install', '--no-cache-dir', ...flags, ...coreDeps], root)) {
-        installed = true;
-        break;
+  // Prefer a project-local virtualenv so packages stay inside the project dir on Render.
+  if (fs.existsSync(venvPy) || tryRun(sysPy, ['-m', 'venv', venvDir])) {
+    if (fs.existsSync(venvPy)) {
+      console.log(`[Backend] Installing requirements into virtualenv: ${venvDir}`);
+      if (!tryRun(venvPy, ['-m', 'pip', 'install', '--no-cache-dir', '-r', reqFile])) {
+        console.warn('[Backend] Full requirements.txt failed in venv; installing core API deps...');
+        tryRun(venvPy, ['-m', 'pip', 'install', '--no-cache-dir', ...coreDeps]);
+      }
+      if (isBackendReady(venvPy, process.env)) {
+        console.log('[Backend] Verified Flask/Gunicorn ready in virtualenv.');
+        return;
       }
     }
   }
 
-  if (canExecute(targetPy, ['-c', 'import flask'])) {
-    console.log('[Backend] Verified Flask is importable.');
-  } else {
-    console.error('[Backend] ERROR: Flask is still not importable after install attempts!');
-    if (!installed) {
-      console.error('[Backend] Ensure Python 3 and pip/venv are available in this environment.');
+  // Fallback: install directly into backend/.pydeps via --target (no venv needed, avoids PEP 668,
+  // and stays inside the project directory so Render carries it from build to runtime).
+  console.log(`[Backend] Virtualenv unavailable or incomplete; installing into ${pydepsDir}`);
+  fs.mkdirSync(pydepsDir, { recursive: true });
+  if (!tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', '--upgrade', '--target', pydepsDir, '-r', reqFile])) {
+    console.warn('[Backend] Full requirements.txt failed with --target; installing core API deps...');
+    tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', '--upgrade', '--target', pydepsDir, ...coreDeps]);
+  }
+  if (isBackendReady(sysPy, buildEnvWithPydeps())) {
+    console.log(`[Backend] Verified Flask/Gunicorn ready in ${pydepsDir}.`);
+    return;
+  }
+
+  // Last resort: standard pip install (with --break-system-packages on Debian Bookworm if needed).
+  const extraFlags = isWin ? [[]] : [['--break-system-packages'], [], ['--user']];
+  for (const flags of extraFlags) {
+    if (tryRun(sysPy, ['-m', 'pip', 'install', '--no-cache-dir', ...flags, ...coreDeps])) {
+      break;
     }
+  }
+  if (isBackendReady(sysPy, process.env)) {
+    console.log('[Backend] Verified Flask/Gunicorn ready in system Python.');
+  } else {
+    console.error('[Backend] ERROR: Flask/Gunicorn still not importable after all install attempts.');
   }
 };
 
 console.log('=== [1/4] Installing Frontend Dependencies ===');
-execSync(`${npmCmd} --prefix frontend install`, { cwd: root, stdio: 'inherit' });
+execSync(`${npmCmd} --prefix frontend install --include=dev`, { cwd: root, stdio: 'inherit' });
 
 console.log('\n=== [2/4] Building Vite Frontend ===');
 execSync(`${npmCmd} --prefix frontend run build`, { cwd: root, stdio: 'inherit' });

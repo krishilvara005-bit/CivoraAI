@@ -41,7 +41,16 @@ export function createApp({ backend, dist, quiet = false }) {
     } catch {
       /* backend unreachable */
     }
-    res.status(backendStatus === 'ok' ? 200 : 503).json({ gateway: 'ok', backend: backendStatus });
+    const payload = { gateway: 'ok', backend: backendStatus };
+    if (backendStatus !== 'ok' && process.env.CIVORA_BACKEND_STATUS_FILE) {
+      try {
+        const reason = fs.readFileSync(process.env.CIVORA_BACKEND_STATUS_FILE, 'utf8').trim();
+        if (reason) payload.reason = reason;
+      } catch {
+        /* ignore */
+      }
+    }
+    res.status(backendStatus === 'ok' ? 200 : 503).json(payload);
   });
 
   // Mounted at the root with a path filter so the /api prefix reaches Flask unchanged.
