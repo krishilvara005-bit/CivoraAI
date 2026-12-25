@@ -718,6 +718,9 @@ def _safe_ocr(path, ext):
         if "libGL" in str(e) or "cv2" in str(e):
             return _empty("unavailable", [
                 f"The drawing reader could not load OpenCV ({e})."])
+        if _LOW_MEM:
+            return _empty("unavailable", [
+                "Automatic drawing OCR is not installed on this low-memory server. Enter the details by hand, or set PLAN_READER=vision with ANTHROPIC_API_KEY in Render."])
         return _empty("unavailable", [
             "The drawing reader is not installed on the server. Run: pip install rapidocr-onnxruntime pymupdf"])
     except Exception as e:

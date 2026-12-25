@@ -5,20 +5,6 @@ import path from 'node:path';
 
 const isWin = process.platform === 'win32';
 const CORE_DEPS = ['Flask>=3.0,<4', 'gunicorn>=22', 'python-dotenv>=1.0', 'anthropic>=0.40'];
-// Install RapidOCR's deps using opencv-python-headless on Linux so libGL.so.1 is not required.
-const OCR_BASE_DEPS = [
-  'pymupdf>=1.24',
-  'pillow>=10',
-  'numpy>=1.26',
-  'onnxruntime>=1.16',
-  'pyclipper',
-  'PyYAML',
-  'Shapely',
-  'six',
-  'tqdm',
-  isWin ? 'opencv-python>=4.8' : 'opencv-python-headless>=4.8',
-];
-const OCR_PKG = 'rapidocr-onnxruntime>=1.3';
 
 export function createStatusWriter(statusFile) {
   return (value) => {
@@ -119,53 +105,6 @@ async function ensurePipForPython(py, env, writeStatus) {
   return false;
 }
 
-function runAsync(cmd, args, env) {
-  return new Promise((resolve) => {
-    const p = spawn(cmd, args, { stdio: 'inherit', env });
-    p.on('error', () => resolve(false));
-    p.on('exit', (code) => resolve(code === 0));
-  });
-}
-
-async function installOcrInBackground(py, env, pydepsDir, writeOcrStatus) {
-  if (isOcrReady(py, env)) {
-    writeOcrStatus('ready');
-    return;
-  }
-
-  writeOcrStatus('installing');
-  console.log(`[Backend] Drawing reader not found; installing headless OCR deps into ${pydepsDir}...`);
-  fs.mkdirSync(pydepsDir, { recursive: true });
-
-  const hasPip = await ensurePipForPython(py, env, null);
-  if (!hasPip) {
-    writeOcrStatus('pip_missing');
-    return;
-  }
-
-  const targetArgs = ['--no-cache-dir', '--prefer-binary', '--target', pydepsDir];
-  const baseOk = await runAsync(py, ['-m', 'pip', 'install', ...targetArgs, ...OCR_BASE_DEPS], env);
-  if (!baseOk) {
-    console.error('[Backend] OCR base dependency install failed.');
-    writeOcrStatus('failed_base');
-    return;
-  }
-  const ocrOk = await runAsync(py, ['-m', 'pip', 'install', ...targetArgs, '--no-deps', OCR_PKG], env);
-  if (!ocrOk) {
-    console.error('[Backend] rapidocr-onnxruntime install failed.');
-    writeOcrStatus('failed_ocr');
-    return;
-  }
-
-  if (isOcrReady(py, env)) {
-    console.log('[Backend] Drawing reader (RapidOCR + PyMuPDF + headless OpenCV) is ready.');
-    writeOcrStatus('ready');
-  } else {
-    console.error('[Backend] Drawing reader still failed to import after install.');
-    writeOcrStatus('failed_import');
-  }
-}
-
 async function selfHealCoreDeps(backendDir, pydepsDir, ocrStatusFile, writeStatus) {
   const candidates = listPythonCandidates(backendDir);
   if (!candidates.length) {
@@ -209,7 +148,6 @@ export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onP
   let shuttingDown = false;
   let active = null;
   let restartAttempts = 0;
-  let ocrInstallStarted = false;
 
   const setActive = (proc) => {
     active = proc;
@@ -223,18 +161,11 @@ export function startCoLocatedBackend({ backendDir, backendPort, statusFile, onP
         : ['-m', 'flask', '--app', 'wsgi', 'run', '--host', '127.0.0.1', '--port', String(backendPort)];
 
     writeStatus('starting');
+    writeOcrStatus(isOcrReady(py, env) ? 'ready' : 'unavailable');
     console.log(`[Backend] Starting with ${py} ${args.join(' ')}`);
 
     const proc = spawn(py, args, { cwd: backendDir, stdio: 'inherit', env });
     setActive(proc);
-
-    if (!ocrInstallStarted) {
-      ocrInstallStarted = true;
-      installOcrInBackground(py, env, pydepsDir, writeOcrStatus).catch((err) => {
-        console.error('[Backend] Unexpected OCR install error:', err.message);
-        writeOcrStatus('failed');
-      });
-    }
 
     proc.on('error', (err) => {
       console.error('[Backend] Failed to launch:', err.message);
